@@ -1,6 +1,7 @@
 import asyncio
 import re
 import time
+from collections import deque
 from typing import Dict, List, Optional
 
 import PTN
@@ -16,6 +17,7 @@ from pyrogram.errors import (
     RPCError,
 )
 
+from Backend.helper.bounded import BoundedDict
 from Backend.logger import LOGGER
 from Backend.helper.settings_manager import SettingsManager
 from Backend.helper.encrypt import encode_string
@@ -31,17 +33,36 @@ MAX_CONCURRENT_CHANNELS = 5
 MIN_TITLE_SCORE = 0.7
 RESULT_CACHE_SECONDS = 60
 
-_last_search_ts: Dict[str, float] = {}
+_last_search_ts = BoundedDict(500)
 _inflight_tasks: Dict[str, asyncio.Task] = {}
-_result_cache: Dict[str, tuple] = {} 
+_result_cache = BoundedDict(200)
 _search_semaphore = asyncio.Semaphore(MAX_CONCURRENT_SEARCHES)
 _channel_semaphore = asyncio.Semaphore(MAX_CONCURRENT_CHANNELS)
 _userbot_session_dead = False
-_chat_title_cache: Dict[int, str] = {}
+_chat_title_cache = BoundedDict(500)
+
+#----- FloodWait: short waits are slept once inline, longer ones pause Userbot search until they pass
+FLOOD_INLINE_MAX = 5
+_search_flood_until = 0.0
+
+
+def _flood_active() -> bool:
+    return time.time() < _search_flood_until
+
+
+async def _handle_flood_wait(e: FloodWait, where: str, retried: bool) -> bool:
+    global _search_flood_until
+    wait = int(getattr(e, "value", 0) or 0)
+    if wait <= FLOOD_INLINE_MAX and not retried:
+        LOGGER.warning(f"[USERBOT] FloodWait {wait}s for {where}: retrying once")
+        await asyncio.sleep(wait)
+        return True
+    _search_flood_until = max(_search_flood_until, time.time() + wait)
+    LOGGER.warning(f"[USERBOT] FloodWait {wait}s for {where}: search paused until it passes")
+    return False
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _MULTIPART_RE = re.compile(r"(?:part|cd|disc|disk)[s._-]*\d+(?=\.\w+$)", re.IGNORECASE)
-_ALT_PART_RE = re.compile(r"^(.*?)[\s._-]*(?:part|cd|disc|disk|pt)[\s._-]*0*(\d{1,3})(?=\.\w+$|$)", re.IGNORECASE)
 _VIDEO_EXTS = (".mkv", ".mp4", ".avi", ".ts", ".m4v", ".mov", ".wmv", ".webm", ".flv")
 SPLIT_SCAN_WINDOW = 20
 _APOSTROPHE_RE = re.compile(r"['\u2018\u2019`\u00B4]")
@@ -154,7 +175,20 @@ def _is_combined_filename(filename: str, parsed: Optional[dict] = None) -> bool:
     return False
 
 
-def _validate_name(filename: str, expected_title: str, season: Optional[int], episode: Optional[int]) -> Optional[dict]:
+#----- Movie file whose own year is more than a year off the requested one (remake / same-name title)
+def _year_mismatch(parsed: dict, year: Optional[int], season: Optional[int], episode: Optional[int]) -> bool:
+    if year is None or season is not None or episode is not None:
+        return False
+    found = parsed.get("year")
+    if isinstance(found, list):
+        found = found[0] if found else None
+    try:
+        return abs(int(found) - int(year)) > 1
+    except (TypeError, ValueError):
+        return False
+
+
+def _validate_name(filename: str, expected_title: str, season: Optional[int], episode: Optional[int], year: Optional[int] = None) -> Optional[dict]:
     try:
         parsed = PTN.parse(filename)
     except Exception:
@@ -163,6 +197,9 @@ def _validate_name(filename: str, expected_title: str, season: Optional[int], ep
         LOGGER.info(f"Skipping {filename}: combined episode pack")
         return None
     if not _matches_episode(parsed, season, episode, filename=filename):
+        return None
+    if _year_mismatch(parsed, year, season, episode):
+        LOGGER.info(f"Skipping {filename}: year {parsed.get('year')} != {year}")
         return None
 
     result_title = parsed.get("title", "")
@@ -178,10 +215,10 @@ def _validate_name(filename: str, expected_title: str, season: Optional[int], ep
     return parsed
 
 
-def _parse_and_validate(filename: str, expected_title: str, season: Optional[int], episode: Optional[int]) -> Optional[dict]:
+def _parse_and_validate(filename: str, expected_title: str, season: Optional[int], episode: Optional[int], year: Optional[int] = None) -> Optional[dict]:
     if _MULTIPART_RE.search(filename):
         return None
-    return _validate_name(filename, expected_title, season, episode)
+    return _validate_name(filename, expected_title, season, episode, year)
 
 
 def _split_part_info(filename: str) -> Optional[tuple]:
@@ -195,12 +232,6 @@ def _split_part_info(filename: str) -> Optional[tuple]:
     info = parse_split_info(filename)
     if info:
         return info[0], info[1], strip_part_suffix(filename), False
-    m = _ALT_PART_RE.match(filename)
-    if m and m.group(1).strip(" ._-"):
-        ext_m = re.search(r"(\.\w+)$", filename)
-        display = m.group(1).strip(" ._-") + (ext_m.group(1) if ext_m else ".mkv")
-        base = _NORMALIZE_ALT_RE.sub(".", m.group(1)).strip(".").lower()
-        return base, int(m.group(2)), display, False
     return None
 
 
@@ -357,16 +388,23 @@ async def _search_channel(
     expected_title: str,
     season: Optional[int],
     episode: Optional[int],
+    year: Optional[int] = None,
 ) -> List[Dict]:
     global _userbot_session_dead
+
+    if _flood_active():
+        return []
 
     async with _channel_semaphore:
         results: List[Dict] = []
         split_groups: Dict[str, dict] = {}
         seen_msg_ids: set = set()
+        retried = False
 
-        for msg_filter in (enums.MessagesFilter.VIDEO, enums.MessagesFilter.DOCUMENT):
-            if len(results) >= MAX_RESULTS_PER_CHAT:
+        pending = deque((enums.MessagesFilter.VIDEO, enums.MessagesFilter.DOCUMENT))
+        while pending:
+            msg_filter = pending.popleft()
+            if len(results) >= MAX_RESULTS_PER_CHAT or _flood_active():
                 break
             try:
                 async for message in client.search_messages(
@@ -388,11 +426,11 @@ async def _search_channel(
                         base, _part_num, display, is_zip = split
                         if base in split_groups:
                             continue
-                        parsed = _validate_name(display, expected_title, season, episode)
+                        parsed = _validate_name(display, expected_title, season, episode, year)
                         if parsed is None:
                             continue
                         parts = await _gather_split_parts(client, chat_id, message.id, base)
-                        if len(parts) < 2:
+                        if len(parts) < 2 or sorted(parts) != list(range(1, len(parts) + 1)):
                             continue
                         split_groups[base] = {
                             "parts": parts,
@@ -405,7 +443,7 @@ async def _search_channel(
                     filename = _video_filename(message)
                     if not filename:
                         continue
-                    parsed = _parse_and_validate(filename, expected_title, season, episode)
+                    parsed = _parse_and_validate(filename, expected_title, season, episode, year)
                     if parsed is None:
                         continue
 
@@ -445,14 +483,17 @@ async def _search_channel(
                         break
 
             except FloodWait as e:
-                LOGGER.warning(f"[USERBOT] FloodWait for {chat_title}: sleeping {e.value}s")
-                await asyncio.sleep(e.value)
-            except (ChatAdminRequired, ChannelPrivate, PeerIdInvalid, UserNotParticipant, RPCError) as e:
-                LOGGER.warning(f"[USERBOT] Cannot access channel {chat_title} ({chat_id}): {e}")
-                break
+                if not await _handle_flood_wait(e, chat_title, retried):
+                    break
+                retried = True
+                pending.appendleft(msg_filter)
+            #----- Session errors are RPCError subclasses: they must be caught first
             except (AuthKeyUnregistered, SessionRevoked) as e:
                 LOGGER.error(f"[USERBOT] Session invalid ({type(e).__name__}): {e}")
                 _userbot_session_dead = True
+                break
+            except (ChatAdminRequired, ChannelPrivate, PeerIdInvalid, UserNotParticipant, RPCError) as e:
+                LOGGER.warning(f"[USERBOT] Cannot access channel {chat_title} ({chat_id}): {e}")
                 break
             except Exception as e:
                 LOGGER.warning(f"[USERBOT] Unexpected error searching {chat_title} ({chat_id}): {e}")
@@ -535,11 +576,11 @@ async def global_search(
     _last_search_ts[key] = now
     if target_ids:
         task = asyncio.create_task(
-            _run_global_search(expected_title, query_candidates, target_ids, season, episode)
+            _run_global_search(expected_title, query_candidates, target_ids, season, episode, year)
         )
     else:
         task = asyncio.create_task(
-            _run_true_global_search(expected_title, query_candidates, season, episode)
+            _run_true_global_search(expected_title, query_candidates, season, episode, year)
         )
     _inflight_tasks[key] = task
     try:
@@ -556,6 +597,7 @@ async def _run_global_search(
     target_ids: List[int],
     season: Optional[int],
     episode: Optional[int],
+    year: Optional[int] = None,
 ) -> List[Dict]:
     async with _search_semaphore:
         chat_titles = await asyncio.gather(
@@ -569,7 +611,7 @@ async def _run_global_search(
 
         all_results: List[Dict] = []
         for attempt_idx, search_query in enumerate(query_candidates):
-            if _userbot_session_dead:
+            if _userbot_session_dead or _flood_active():
                 break
 
             LOGGER.info(
@@ -578,7 +620,7 @@ async def _run_global_search(
             )
 
             search_tasks = [
-                _search_channel(botmod.Userbot, int(cid), title, search_query, expected_title, season, episode)
+                _search_channel(botmod.Userbot, int(cid), title, search_query, expected_title, season, episode, year)
                 for cid, title in zip(target_ids, resolved_titles)
             ]
             per_channel_results = await asyncio.gather(*search_tasks, return_exceptions=True)
@@ -606,6 +648,7 @@ async def _run_true_global_search(
     query_candidates: List[str],
     season: Optional[int],
     episode: Optional[int],
+    year: Optional[int] = None,
 ) -> List[Dict]:
     global _userbot_session_dead
     async with _search_semaphore:
@@ -614,15 +657,18 @@ async def _run_true_global_search(
         seen_msg_ids: set = set()
 
         for attempt_idx, search_query in enumerate(query_candidates):
-            if _userbot_session_dead:
+            if _userbot_session_dead or _flood_active():
                 break
 
             LOGGER.info(
                 f"[USERBOT] True global search attempt {attempt_idx + 1}/{len(query_candidates)}: '{search_query}'"
             )
 
-            for msg_filter in (enums.MessagesFilter.VIDEO, enums.MessagesFilter.DOCUMENT):
-                if len(all_results) + len(split_groups) >= MAX_RESULTS:
+            retried = False
+            pending = deque((enums.MessagesFilter.VIDEO, enums.MessagesFilter.DOCUMENT))
+            while pending:
+                msg_filter = pending.popleft()
+                if len(all_results) + len(split_groups) >= MAX_RESULTS or _flood_active():
                     break
                 try:
                     async for message in botmod.Userbot.search_global(
@@ -655,11 +701,11 @@ async def _run_true_global_search(
                             group_key = f"{chat_id}:{base}"
                             if group_key in split_groups:
                                 continue
-                            parsed = _validate_name(display, expected_title, season, episode)
+                            parsed = _validate_name(display, expected_title, season, episode, year)
                             if parsed is None:
                                 continue
                             parts = await _gather_split_parts(botmod.Userbot, chat_id, message.id, base)
-                            if len(parts) < 2:
+                            if len(parts) < 2 or sorted(parts) != list(range(1, len(parts) + 1)):
                                 continue
                             split_groups[group_key] = {
                                 "chat_id": chat_id,
@@ -674,7 +720,7 @@ async def _run_true_global_search(
                         filename = _video_filename(message)
                         if not filename:
                             continue
-                        parsed = _parse_and_validate(filename, expected_title, season, episode)
+                        parsed = _parse_and_validate(filename, expected_title, season, episode, year)
                         if parsed is None:
                             continue
 
@@ -713,8 +759,10 @@ async def _run_true_global_search(
                             break
 
                 except FloodWait as e:
-                    LOGGER.warning(f"[USERBOT] FloodWait on true global: sleeping {e.value}s")
-                    await asyncio.sleep(e.value)
+                    if not await _handle_flood_wait(e, "true global search", retried):
+                        break
+                    retried = True
+                    pending.appendleft(msg_filter)
                 except (AuthKeyUnregistered, SessionRevoked) as e:
                     LOGGER.error(f"[USERBOT] Session invalid ({type(e).__name__}): {e}")
                     _userbot_session_dead = True

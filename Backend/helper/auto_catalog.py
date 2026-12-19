@@ -1,10 +1,13 @@
 import asyncio
+import re
 from datetime import datetime
 from typing import Dict, List, Optional, Set, Tuple
 
 import httpx
 
+from Backend.helper.database import iter_docs_snapshot
 from Backend.helper.metadata import tmdb_api_key
+from Backend.helper.bounded import BoundedDict
 from Backend.logger import LOGGER
 
 AUTO_CATALOG_REGION = "IN"
@@ -26,7 +29,7 @@ AUTO_CATALOG_DEFINITIONS = [
     {"key": "korean", "name": "Korean", "group": "Language"},
 
     {"key": "top_rated", "name": "Top Rated", "group": "Smart"},
-    {"key": "recently_added", "name": "Recently Added", "group": "Smart"},
+    {"key": "latest_releases", "name": "Latest Releases", "group": "Smart"},
 
     {"key": "netflix", "name": "Netflix", "group": "OTT"},
     {"key": "prime_video", "name": "Prime Video", "group": "OTT"},
@@ -114,6 +117,41 @@ def _doc_item(doc: dict) -> dict:
     }
 
 
+RECENT = "Latest Releases"
+_LEGACY_RECENT = "Recently Added"
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def release_date(doc: dict, details: Optional[dict] = None) -> Optional[str]:
+    details = details or {}
+    today = datetime.utcnow().strftime("%Y-%m-%d")
+    aired = sorted(
+        (d for d in (str(e.get("released") or "")[:10]
+                     for s in doc.get("seasons") or [] for e in s.get("episodes") or [])
+         if _DATE_RE.match(d)),
+        reverse=True,
+    )
+    candidates = [*aired, details.get("release_date"), details.get("last_air_date"),
+                  details.get("first_air_date"), doc.get("release_date")]
+    known = next((d for d in candidates if d and str(d) <= today), None)
+    return known or (f"{doc['release_year']}-01-01" if doc.get("release_year") else None)
+
+
+def _stored_tags(doc: dict) -> List[str]:
+    return [RECENT if tag == _LEGACY_RECENT else tag for tag in (doc.get("auto_tags") or [])]
+
+
+def _catalog_item(doc: dict, tag: str) -> dict:
+    item = _doc_item(doc)
+    if tag == RECENT and doc.get("release_date"):
+        item["release_date"] = doc["release_date"]
+    return item
+
+
+def catalog_sort_key(item: dict) -> str:
+    return str(item.get("release_date") or item.get("updated_on") or item.get("added_at") or "")
+
+
 def _provider_bucket(provider_name: str) -> Optional[str]:
     value = (provider_name or "").strip().lower()
     if not value:
@@ -147,18 +185,40 @@ def _is_already_synced(doc: dict) -> bool:
 
     if not synced_at:
         return False
+    if RECENT in _stored_tags(doc) and not doc.get("release_date"):
+        return False
     if doc_updated_on and source_updated_on and doc_updated_on != source_updated_on:
         return False
     return True
 
 
+async def _settings_state(db) -> dict:
+    col = db.dbs["tracking"]["state"]
+    state = await col.find_one({"_id": "auto_catalog_settings"}) or {}
+    if state.get("latest_releases_default"):
+        return state
+    keys = {"latest_releases" if k == "recently_added" else k for k in (state.get("enabled_keys") or [])}
+    keys.add("latest_releases")
+    state = {**state, "enabled_keys": sorted(keys), "latest_releases_default": True}
+    await col.update_one(
+        {"_id": "auto_catalog_settings"},
+        {"$set": {"enabled_keys": state["enabled_keys"], "latest_releases_default": True}},
+        upsert=True,
+    )
+    await db.dbs["tracking"]["custom_catalogs"].update_one(
+        {"auto_key": "auto_recently_added"},
+        {"$set": {"auto_key": "auto_latest_releases", "name": RECENT}},
+    )
+    return state
+
+
 async def has_auto_catalog_settings(db) -> bool:
-    state = await db.dbs["tracking"]["state"].find_one({"_id": "auto_catalog_settings"})
-    return bool(state and isinstance(state.get("enabled_keys"), list))
+    state = await _settings_state(db)
+    return isinstance(state.get("enabled_keys"), list)
 
 
 async def get_auto_catalog_settings(db) -> dict:
-    state = await db.dbs["tracking"]["state"].find_one({"_id": "auto_catalog_settings"}) or {}
+    state = await _settings_state(db)
     configured = isinstance(state.get("enabled_keys"), list)
 
     enabled_keys = state.get("enabled_keys") if configured else []
@@ -194,6 +254,34 @@ async def _enabled_catalog_names(db) -> Set[str]:
     settings = await get_auto_catalog_settings(db)
     keys = settings.get("enabled_keys") or []
     return {CATALOG_BY_KEY[key]["name"] for key in keys if key in CATALOG_BY_KEY}
+
+
+#----- "Latest Releases" is time-based (release_year >= last year), so it is re-derived every run
+def _is_recent(doc: dict) -> bool:
+    try:
+        return int(doc.get("release_year")) >= datetime.utcnow().year - 1
+    except (TypeError, ValueError):
+        return False
+
+
+def _with_recent(doc: dict, tags: List[str]) -> List[str]:
+    out = {t for t in (tags or []) if t != RECENT}
+    if _is_recent(doc):
+        out.add(RECENT)
+    return sorted(out)
+
+
+class _TMDBUnavailable(Exception):
+    pass
+
+
+#----- 200 → body, 404 → {} (title really missing), anything else (429/5xx) → raise so it is not cached
+def _tmdb_json(resp) -> dict:
+    if resp.status_code == 200:
+        return resp.json()
+    if resp.status_code == 404:
+        return {}
+    raise _TMDBUnavailable(f"TMDB HTTP {resp.status_code}")
 
 
 def classify_media_from_tmdb(doc: dict, details: dict, watch_data: dict, enabled_names: Set[str]) -> dict:
@@ -238,12 +326,8 @@ def classify_media_from_tmdb(doc: dict, details: dict, watch_data: dict, enabled
     except Exception:
         pass
 
-    if doc.get("release_year"):
-        try:
-            if int(doc.get("release_year")) >= datetime.utcnow().year - 1:
-                tags.add("Recently Added")
-        except Exception:
-            pass
+    if _is_recent(doc):
+        tags.add(RECENT)
 
     provider_names = _extract_provider_names(watch_data)
     if provider_names:
@@ -268,9 +352,9 @@ def classify_media_from_tmdb(doc: dict, details: dict, watch_data: dict, enabled
     }
 
 
-_TMDB_FIND_CACHE: dict = {}
-_TMDB_DETAILS_CACHE: dict = {}
-_TMDB_PROVIDERS_CACHE: dict = {}
+_TMDB_FIND_CACHE = BoundedDict(500)
+_TMDB_DETAILS_CACHE = BoundedDict(300)
+_TMDB_PROVIDERS_CACHE = BoundedDict(300)
 _TMDB_INFLIGHT: Dict[tuple, asyncio.Future] = {}
 
 
@@ -316,10 +400,9 @@ async def _fetch_tmdb_data(client: httpx.AsyncClient, doc: dict) -> tuple[dict, 
                 f"https://api.themoviedb.org/3/find/{imdb_id}",
                 params={"api_key": api_key, "external_source": "imdb_id"},
             )
-            if resp.status_code != 200:
-                return None
+            body = _tmdb_json(resp)
             result_key = "tv_results" if media_type == "tv" else "movie_results"
-            results = resp.json().get(result_key) or []
+            results = body.get(result_key) or []
             return results[0].get("id") if results else None
 
         tmdb_id = await _cached_call(_TMDB_FIND_CACHE, (media_type, imdb_id), "find", _find)
@@ -333,22 +416,24 @@ async def _fetch_tmdb_data(client: httpx.AsyncClient, doc: dict) -> tuple[dict, 
             f"https://api.themoviedb.org/3/{media_type}/{tmdb_id}",
             params={"api_key": api_key, "language": "en-US", "append_to_response": "keywords"},
         )
-        return resp.json() if resp.status_code == 200 else {}
+        return _tmdb_json(resp)
 
     async def _providers():
         resp = await client.get(
             f"https://api.themoviedb.org/3/{media_type}/{tmdb_id}/watch/providers",
             params={"api_key": api_key},
         )
-        return resp.json() if resp.status_code == 200 else {}
+        return _tmdb_json(resp)
 
     details, providers = await asyncio.gather(
         _cached_call(_TMDB_DETAILS_CACHE, (media_type, tmdb_id), "details", _details),
         _cached_call(_TMDB_PROVIDERS_CACHE, (media_type, tmdb_id), "providers", _providers),
         return_exceptions=True,
     )
-    details = details if not isinstance(details, Exception) else {}
-    providers = providers if not isinstance(providers, Exception) else {}
+    #----- A failed fetch must not mark the title synced with empty data
+    for result in (details, providers):
+        if isinstance(result, Exception):
+            raise _TMDBUnavailable(str(result) or type(result).__name__)
     return details, providers
 
 
@@ -359,8 +444,8 @@ async def _iter_all_media(db, *, force_refresh: bool = False):
             continue
 
         for collection_name in ["movie", "tv"]:
-            cursor = db.dbs[db_key][collection_name].find({"tmdb_id": {"$exists": True, "$ne": None}})
-            async for doc in cursor:
+            #----- Snapshot ids first: TMDB calls between docs would time out a live cursor
+            async for doc in iter_docs_snapshot(db.dbs[db_key][collection_name], {"tmdb_id": {"$exists": True, "$ne": None}}):
                 doc["db_index"] = db_index
                 doc["media_type"] = "tv" if collection_name == "tv" else "movie"
                 if not force_refresh and _is_already_synced(doc):
@@ -376,7 +461,9 @@ async def _classify_one(db, client: httpx.AsyncClient, semaphore: asyncio.Semaph
             classification = classify_media_from_tmdb(doc, details or {}, watch_data or {}, enabled_names)
 
             now = datetime.utcnow()
+            doc["release_date"] = release_date(doc, details or {})
             update_data = {
+                "release_date": doc["release_date"],
                 "original_language": classification.get("original_language"),
                 "origin_country": classification.get("origin_country", []),
                 "production_countries": classification.get("production_countries", []),
@@ -402,7 +489,9 @@ async def _classify_one(db, client: httpx.AsyncClient, semaphore: asyncio.Semaph
             return doc, classification
         except Exception as e:
             LOGGER.warning(f"Auto catalog classification failed for {doc.get('title')} ({doc.get('tmdb_id')}): {e}")
-            return doc, {"auto_tags": doc.get("auto_tags", []) or []}
+            #----- Not marked synced (retried next run); local tags (Top Rated/Latest/Anime…) still apply now
+            local = classify_media_from_tmdb(doc, {}, {}, enabled_names).get("auto_tags") or []
+            return doc, {"auto_tags": _with_recent(doc, [*_stored_tags(doc), *local])}
 
 
 async def sync_single_media(db, *, tmdb_id, media_type: str) -> dict:
@@ -442,8 +531,7 @@ async def sync_single_media(db, *, tmdb_id, media_type: str) -> dict:
         tag for tag in (classification.get("auto_tags") or []) if tag in enabled_names
     ]
     if tags:
-        item = _doc_item(media_doc)
-        await _flush_quick_items(db, {tag: [item] for tag in tags})
+        await _flush_quick_items(db, {tag: [_catalog_item(media_doc, tag)] for tag in tags})
 
     LOGGER.info(
         f"Auto catalog instant index: '{media_doc.get('title')}' "
@@ -496,7 +584,7 @@ async def _flush_quick_items(db, catalog_items: Dict[str, List[dict]]) -> None:
         )
 
         for item in items:
-            await collection.update_one(
+            result = await collection.update_one(
                 {
                     "auto_key": auto_key,
                     "items": {
@@ -515,11 +603,41 @@ async def _flush_quick_items(db, catalog_items: Dict[str, List[dict]]) -> None:
                     "$inc": {"item_count": 1},
                 },
             )
+            if not result.modified_count and item.get("release_date"):
+                await collection.update_one(
+                    {
+                        "auto_key": auto_key,
+                        "items": {
+                            "$elemMatch": {
+                                "tmdb_id": item["tmdb_id"],
+                                "db_index": item["db_index"],
+                                "media_type": item["media_type"],
+                            }
+                        },
+                    },
+                    {"$set": {"items.$.release_date": item["release_date"]}},
+                )
+
+
+#----- Persist re-derived tags without touching updated_on (that would force a TMDB re-sync)
+async def _save_tags(db, doc: dict, tags: List[str]) -> None:
+    try:
+        coll = db.dbs[f"storage_{int(doc.get('db_index', 1))}"][_media_type(doc)]
+        await coll.update_one({"_id": doc["_id"]}, {"$set": {"auto_tags": tags}})
+    except Exception as e:
+        LOGGER.warning(f"Auto catalog tag refresh failed for {doc.get('title')}: {e}")
 
 
 async def _rebuild_auto_catalogs(db, catalog_items: Dict[str, List[dict]], enabled_names: Set[str]) -> None:
     collection = db.dbs["tracking"]["custom_catalogs"]
     now = datetime.utcnow()
+
+    #----- Enabled catalogs whose titles all left are emptied (existing ones only; no empty catalog is created)
+    for name in sorted(enabled_names - set(catalog_items)):
+        await collection.update_one(
+            {"auto_key": _catalog_key(name)},
+            {"$set": {"items": [], "item_count": 0, "updated_at": now, "last_auto_sync": now}},
+        )
 
     for name, items in catalog_items.items():
         seen = set()
@@ -531,7 +649,7 @@ async def _rebuild_auto_catalogs(db, catalog_items: Dict[str, List[dict]], enabl
             seen.add(key)
             unique_items.append(item)
 
-        unique_items.sort(key=lambda it: it.get("updated_on") or it.get("added_at") or datetime.min, reverse=True)
+        unique_items.sort(key=catalog_sort_key, reverse=True)
 
         await collection.update_one(
             {"auto_key": _catalog_key(name)},
@@ -620,7 +738,7 @@ async def run_auto_catalog_sync(db, *, force: bool = False, force_refresh: bool 
         if not tmdb_api_key():
             LOGGER.warning(
                 "Auto catalog: no TMDB API key configured — only 'Top Rated' and "
-                "'Recently Added' will populate; language & OTT catalogs need a TMDB key."
+                "'Latest Releases' will populate; language & OTT catalogs need a TMDB key."
             )
 
         #----- Group a title's stored/fresh tags into the catalogs it belongs to
@@ -631,9 +749,8 @@ async def run_auto_catalog_sync(db, *, force: bool = False, force_refresh: bool 
             active = [tag for tag in (tags or []) if tag in enabled_names]
             if active:
                 tagged += 1
-            item = _doc_item(media_doc)
             for tag in active:
-                catalog_items.setdefault(tag, []).append(item)
+                catalog_items.setdefault(tag, []).append(_catalog_item(media_doc, tag))
 
         try:
             timeout = httpx.Timeout(18.0, connect=10.0)
@@ -648,7 +765,11 @@ async def run_auto_catalog_sync(db, *, force: bool = False, force_refresh: bool 
                     #----- Already-tagged titles skip TMDB; reuse their stored tags
                     if already_synced:
                         skipped += 1
-                        collect(doc, doc.get("auto_tags") or [])
+                        stored = _stored_tags(doc)
+                        tags = _with_recent(doc, stored)
+                        if tags != sorted(stored):
+                            await _save_tags(db, doc, tags)
+                        collect(doc, tags)
                         continue
 
                     classified += 1

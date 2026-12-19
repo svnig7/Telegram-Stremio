@@ -11,9 +11,10 @@ from Backend.fastapi import server
 from Backend.fastapi.main import app
 from Backend.helper import subscription_task_manager
 from Backend.helper.link_checker import DeadLinkChecker
+from Backend.helper.own_bots import reload_helpers, sweep_copies, warm_pools
 from Backend.helper.pinger import ping
 from Backend.helper.pyro import restart_notification, setup_bot_commands
-from Backend.helper.scan_manager import dbcheck_manager, duplicate_manager, scan_manager
+from Backend.helper.scan_manager import dbcheck_manager, duplicate_manager, low_quality_manager, scan_manager
 from Backend.helper.session_auth import get_active_session_string
 from Backend.helper.settings_manager import SettingsManager
 from Backend.logger import LOGGER
@@ -40,6 +41,7 @@ async def start_services():
         await scan_manager.load(db)
         dbcheck_manager.bind_db(db)
         duplicate_manager.bind_db(db)
+        low_quality_manager.bind_db(db)
         await asyncio.sleep(0.3)
 
         await db.reload_extra_databases(SettingsManager.current().extra_databases)
@@ -66,6 +68,11 @@ async def start_services():
 
         LOGGER.info("Initializing Multi Clients...")
         await initialize_clients()
+        from Backend.fastapi.routes.stream_routes import warm_streamers
+        warm_streamers()
+        LOGGER.info(f"Helper bots: {await reload_helpers()} active")
+        loop.create_task(sweep_copies())
+        loop.create_task(warm_pools())
         await asyncio.sleep(2)
 
         await setup_bot_commands(StreamBot)

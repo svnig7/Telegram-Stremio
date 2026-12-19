@@ -75,6 +75,9 @@ def parse_media_name(name: str) -> dict:
         except Exception as e:
             LOGGER.warning(f"GuessIt parsing failed for {name}: {e}")
 
+    if not parsed["quality"] and (m := _RES_GLUED_RE.search(name)):
+        parsed["quality"] = m.group(0).lower()
+
     # Normalize season 0 → None (specials folder only, not a real season for routing)
     try:
         if parsed.get("season") is not None and int(parsed["season"]) == 0:
@@ -96,6 +99,32 @@ def apply_combined_override(payload: dict, combined: dict) -> None:
         payload["episode_backdrop"] = payload.get("backdrop") or payload.get("poster") or ""
 
 
+_HEIGHT_LABELS = ((2000, "2160p"), (1300, "1440p"), (1000, "1080p"), (700, "720p"), (560, "576p"), (460, "480p"))
+_WIDTH_LABELS = ((3200, "2160p"), (2200, "1440p"), (1600, "1080p"), (1100, "720p"), (900, "576p"), (800, "480p"))
+
+
+def _positive_int(value) -> int | None:
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return None
+    return n if n > 0 else None
+
+
+def quality_from_dimensions(height=None, width=None) -> str | None:
+    h = _positive_int(height)
+    w = _positive_int(width)
+    if h is None and w is None:
+        return None
+    ranks = [label for _, label in _HEIGHT_LABELS] + ["360p"]
+    best = len(ranks) - 1
+    if h is not None:
+        best = min(best, next((i for i, (lim, _) in enumerate(_HEIGHT_LABELS) if h >= lim), best))
+    if w is not None:
+        best = min(best, next((i for i, (lim, _) in enumerate(_WIDTH_LABELS) if w >= lim), best))
+    return ranks[best]
+
+
 def is_multipart_video(filename: str) -> bool:
     return bool(_MULTIPART_RE.search(filename or ""))
 
@@ -105,6 +134,7 @@ def is_multipart_video(filename: str) -> bool:
 _SEASON_EP_RE = _EXPLICIT_SXXEXX_RE
 # Resolution with an explicit trailing 'p' (unambiguous quality marker)
 _RES_WITH_P_RE = re.compile(r"(?i)(?<![\w])(?:240|360|480|576|720|1080|1440|2160|4320)p(?![\w])")
+_RES_GLUED_RE = re.compile(r"(?i)(?<!\d)(?:240|360|480|576|720|1080|1440|2160|4320)p(?!\d)")
 # Bare resolution value with NO trailing 'p' (e.g. "One Piece 1223 720.mkv") is
 # ambiguous with an absolute episode number that happens to equal a common
 # resolution (episode 240, 480, 720...). Only treat it as quality when it's the
@@ -130,6 +160,7 @@ _RELEASE_GROUP_RE = re.compile(r"\[[^\]]{1,40}\]")
 _TITLE_ABS_EP_RE = re.compile(
     r"(?i)^(?P<title>.+?)\s*[-–—]?\s*0*(?P<ep>\d{2,4})\s*$"
 )
+_EP_PREFIX = r"(?:(?:e|ep|episode)\s*)?"
 _YEAR_RE = re.compile(r"(?:^|[\s._\-(])((?:19|20)\d{2})(?:[\s._\-)]|$)")
 
 
@@ -217,17 +248,15 @@ def clean_anime_search_title(title: str, absolute_ep: int | None = None) -> str:
         return t
     t = _RELEASE_GROUP_RE.sub(" ", t)
     t = re.sub(r"[\s._]+", " ", t).strip()
-    if absolute_ep is not None:
-        # Remove trailing " - 1172" / " 1172" / " E1172" matching this absolute
-        t = re.sub(
-            rf"(?i)\s*[-–—]?\s*(?:e|ep|episode)?\s*0*{int(absolute_ep)}\s*$",
-            "",
-            t,
-        ).strip()
-    # Generic trailing absolute-looking number (2–4 digits, optional E-prefix)
-    # when no SxxExx
+    if absolute_ep is None:
+        return t or (title or "").strip()
+    t = re.sub(
+        rf"(?i)(?:\s*[-–—]\s*|\s+){_EP_PREFIX}0*{int(absolute_ep)}\s*$",
+        "",
+        t,
+    ).strip()
     if not _SEASON_EP_RE.search(t):
-        t2 = re.sub(r"(?i)\s*[-–—]?\s*(?:e|ep|episode)?\s*0*\d{2,4}\s*$", "", t).strip()
+        t2 = re.sub(rf"(?i)(?:\s*[-–—]\s*|\s+){_EP_PREFIX}0*\d{{2,4}}\s*$", "", t).strip()
         if t2:
             t = t2
     return t or (title or "").strip()
@@ -276,18 +305,12 @@ def analyze_metadata_failure(filename: str) -> str:
     title = parsed.get("title")
     season = parsed.get("season")
     episode = parsed.get("episode")
-    quality = parsed.get("quality")
 
     if not combined and (isinstance(season, list) or isinstance(episode, list)):
         return (
             "The name spans multiple seasons (e.g. S01-S03) that can't be filed as one entry. "
             "Upload one season per file. Combined episode packs within a single season are fine "
             "when named like 'Show S02 E01-E05' or 'Show S02 Combined'."
-        )
-    if not quality:
-        return (
-            "No video quality/resolution was found. Add one to the caption "
-            "(e.g. 480p, 720p, 1080p or 2160p)."
         )
     if not title:
         return "No title could be detected. Rename or caption the file with a clear title."

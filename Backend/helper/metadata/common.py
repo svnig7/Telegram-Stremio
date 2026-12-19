@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import asyncio
 import re
+import time
 from difflib import SequenceMatcher
 from typing import Any, Dict, Optional
 from urllib.parse import quote
 
 from rapidfuzz import fuzz
 
+from Backend.helper.bounded import BoundedDict
 from Backend.logger import LOGGER
 
 # Match thresholds
@@ -28,13 +30,13 @@ GRADIENT_COVER_BASE = "https://gradient-cover-api.vercel.app"
 API_SEMAPHORE = asyncio.Semaphore(12)
 
 # Shared caches (provider modules may also keep their own)
-IMDB_CACHE: dict = {}
-TMDB_SEARCH_CACHE: dict = {}
-TMDB_DETAILS_CACHE: dict = {}
-EPISODE_CACHE: dict = {}
-ALT_TITLES_CACHE: dict = {}
-TVDB_CACHE: dict = {}
-KITSU_CACHE: dict = {}
+IMDB_CACHE = BoundedDict(300)
+TMDB_SEARCH_CACHE = BoundedDict(300)
+TMDB_DETAILS_CACHE = BoundedDict(300)
+EPISODE_CACHE = BoundedDict(500)
+ALT_TITLES_CACHE = BoundedDict(300)
+TVDB_CACHE = BoundedDict(300)
+KITSU_CACHE = BoundedDict(300)
 
 _INFLIGHT: Dict[tuple, asyncio.Future] = {}
 
@@ -43,9 +45,33 @@ _SYMBOL_STRIP_RE = re.compile(r"[&.\-:]+")
 _HTML_RE = re.compile(r"<[^>]+>")
 
 
+#----- Cache entries are (timestamp, value). Providers swallow errors and return None/{}/[],
+#----- so "empty" results expire after NEGATIVE_TTL (a timeout or 429 is retried later);
+#----- real results live POSITIVE_TTL (metadata rarely changes; BoundedDict also caps size).
+NEGATIVE_TTL = 600
+POSITIVE_TTL = 24 * 3600
+
+
+def _is_empty_result(value) -> bool:
+    return value is None or (isinstance(value, (dict, list, tuple, set, str)) and not value)
+
+
+def _cache_get(store: dict, key):
+    entry = store.get(key)
+    if not isinstance(entry, tuple) or len(entry) != 2:
+        return False, None
+    ts, value = entry
+    ttl = NEGATIVE_TTL if _is_empty_result(value) else POSITIVE_TTL
+    if time.monotonic() - ts >= ttl:
+        store.pop(key, None)
+        return False, None
+    return True, value
+
+
 async def cached_call(store: dict, key, ns: str, producer):
-    if key in store:
-        return store[key]
+    hit, value = _cache_get(store, key)
+    if hit:
+        return value
     flight_key = (ns, key)
     fut = _INFLIGHT.get(flight_key)
     if fut is not None:
@@ -60,11 +86,17 @@ async def cached_call(store: dict, key, ns: str, producer):
             fut.set_exception(e)
             fut.exception()
         raise
-    store[key] = result
+    store[key] = (time.monotonic(), result)
     _INFLIGHT.pop(flight_key, None)
     if not fut.done():
         fut.set_result(result)
     return result
+
+
+#----- Drop TMDB-derived entries (called when the TMDB API key changes)
+def clear_tmdb_caches() -> None:
+    for store in (TMDB_SEARCH_CACHE, TMDB_DETAILS_CACHE, EPISODE_CACHE, ALT_TITLES_CACHE):
+        store.clear()
 
 
 def strip_html(text: str) -> str:
@@ -271,6 +303,19 @@ def format_imdb_images(imdb_id: str) -> dict:
         "backdrop": f"https://images.metahub.space/background/medium/{imdb_id}/img",
         "logo": f"https://images.metahub.space/logo/medium/{imdb_id}/img",
     }
+
+
+ID_REFS = re.compile(r"(?:https?://)?(?:www\.|m\.)?(?:imdb\.com/title/tt\d+|themoviedb\.org/(?:movie|tv)/\d+)\S*|\btt\d{7,10}\b", re.I)
+
+
+def has_raw_ref(text) -> bool:
+    return bool(ID_REFS.search(text or ""))
+
+
+#----- Caption plus the URLs hidden behind its text links (IMDB deeplinks)
+def caption_with_links(message) -> str:
+    urls = [e.url for e in (getattr(message, "caption_entities", None) or []) if getattr(e, "url", None)]
+    return "\n".join([getattr(message, "caption", None) or "", *urls])
 
 
 def extract_default_id(text: str) -> str | None:
