@@ -11,6 +11,51 @@ from Backend.helper.task_manager import edit_message
 
 _PRIVATE_LINK = re.compile(r"t\.me/c/(\d+)(?:/\d+)*/(\d+)")
 _PUBLIC_LINK = re.compile(r"t\.me/([A-Za-z][\w]{3,})/(?:\d+/)?(\d+)")
+_IMDB_ID_RE = re.compile(r"(?i)\bIMDb\s*ID\s*:\s*(tt\d{7,10})\b")
+_TMDB_ID_RE = re.compile(r"(?i)\bTMDB\s*ID\s*:\s*(\d+)\b")
+
+
+def parse_season_episode(filename: str, parsed: dict = None):
+    """Return (season, episode) from common TV filename conventions.
+
+    Supported examples: S01E06, s1e6, E6, Naruto 2 E6, Naruto 2 episode 6.
+    A trailing bare number (e.g. Naruto 6) is treated as episode 6, season 1.
+    Existing parse_media_name results take priority when they contain both values.
+    """
+    parsed = parsed or {}
+    season = parsed.get("season")
+    episode = parsed.get("episode")
+    if season not in (None, "") and episode not in (None, ""):
+        try:
+            return int(season), int(episode)
+        except (TypeError, ValueError):
+            pass
+
+    name = re.sub(r"\.[A-Za-z0-9]{2,5}$", "", (filename or "").strip())
+    patterns = [
+        # S01E06 / s1e6 / S1 E6 / S01.E06
+        (re.compile(r"(?i)(?:^|\b)s(\d{1,3})[ ._-]*e(\d{1,4})\b"), "both"),
+        # Naruto 2 E6 / Naruto Season 2 Episode 6 / Naruto 2 episode 6
+        (re.compile(r"(?i)\b(?:season\s*)?(\d{1,3})[ ._-]*(?:e|ep|episode)\s*0*(\d{1,4})\b"), "both"),
+        (re.compile(r"(?i)\bseason\s*(\d{1,3})\b.*?\b(?:episode|ep|e)\s*0*(\d{1,4})\b"), "both"),
+        # E6 / EP06 / Episode 6; default season to 1 if no season is present.
+        (re.compile(r"(?i)\b(?:e|ep|episode)\s*0*(\d{1,4})\b"), "episode"),
+    ]
+    for pattern, kind in patterns:
+        match = pattern.search(name)
+        if match:
+            if kind == "both":
+                return int(match.group(1)), int(match.group(2))
+            return 1, int(match.group(1))
+
+    # A plain trailing number is accepted only when it follows a title-like word
+    # and is not a year or common resolution/codec marker. Example: "Naruto 6".
+    match = re.search(r"(?i)\b([A-Za-z][A-Za-z0-9 .'-]*?)\s+(\d{1,4})$", name)
+    if match:
+        number = int(match.group(2))
+        if 1 <= number <= 999 and not 1900 <= number <= 2099:
+            return 1, number
+    return season, episode
 
 
 #----- Parse a Telegram post link into (chat_ref, msg_id).
@@ -60,11 +105,17 @@ async def resolve_telegram_message(client, url: str = None, chat_id=None, msg_id
     #----- Prefer the caption over the raw file name, then normalise it to the exact
     #----- filename receiver.py stores (clean, split-suffix stripped, video extension).
     caption = (getattr(message, "caption", None) or "").strip()
-    raw_name = caption or getattr(media, "file_name", None) or "video"
+    # The Telegram media filename is the search input. Never treat the whole
+    # caption (which may contain plot/IDs/metadata) as the actual filename.
+    telegram_filename = (getattr(media, "file_name", None) or "").strip()
+    raw_name = telegram_filename or caption or "video"
     cleaned = clean_filename(raw_name)
+    imdb_match = _IMDB_ID_RE.search(caption)
+    tmdb_match = _TMDB_ID_RE.search(caption)
     split_info = parse_split_info(cleaned)
     raw_size = getattr(media, "file_size", 0) or 0
     parsed = parse_media_name(strip_part_suffix(cleaned) if split_info else cleaned)
+    season, episode = parse_season_episode(strip_part_suffix(cleaned) if split_info else cleaned, parsed)
     file_name = finalize_media_name(raw_name, bool(split_info))
 
     #----- Real video dimensions beat the filename; documents fall back to the name
@@ -79,11 +130,15 @@ async def resolve_telegram_message(client, url: str = None, chat_id=None, msg_id
         "chat_id": str(message.chat.id).replace("-100", ""),
         "msg_id": message.id,
         "name": file_name,
+        "telegram_filename": telegram_filename or file_name,
+        "caption": caption,
+        "caption_imdb_id": imdb_match.group(1) if imdb_match else None,
+        "caption_tmdb_id": int(tmdb_match.group(1)) if tmdb_match else None,
         "raw_size": raw_size,
         "size": get_readable_file_size(raw_size),
         "quality": quality,
-        "season": parsed.get("season"),
-        "episode": parsed.get("episode"),
+        "season": season,
+        "episode": episode,
         "width": getattr(media, "width", 0) or 0,
         "height": height,
         "has_thumb": message_has_thumb(message),

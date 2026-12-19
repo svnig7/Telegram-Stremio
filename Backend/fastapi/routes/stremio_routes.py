@@ -48,7 +48,7 @@ PAGE_SIZE = 15
 
 def _donation():
     text = "Enjoying Telegram Stremio?\nTap to support the developer"
-    return {"name": "❤️ Support", "title": text, "description": text, "externalUrl": "https://donate.weebzonex.workers.dev"}
+    return {"name": "❤️ Support", "title": text, "description": text, "externalUrl": "https://donation.tgbt.workers.dev"}
 
 async def _external_meta_for_id(id: str, parsed: dict, media_type: str) -> Optional[dict]:
     """Resolve basic metadata from TMDB or Cinemeta when an item is not in the database.
@@ -822,6 +822,7 @@ async def get_manifest(token: str, token_data: dict = Depends(verify_token)):
         "name": addon_name,
         "logo": "https://raw.githubusercontent.com/weebzone/Telegram-Stremio/master/assets/brand/logo-256.png",
         "background": "https://raw.githubusercontent.com/weebzone/Telegram-Stremio/master/assets/brand/background.png",
+        "logo": "https://raw.githubusercontent.com/svnig7/svnig7/refs/heads/main/Images/Stremio%20Bot.png",
         "description": addon_desc,
         "types": ["movie", "series"],
         "resources": resources,

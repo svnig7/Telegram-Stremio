@@ -226,15 +226,15 @@ async def pwa_manifest(request: Request):
             "theme_color": theme["colors"]["primary"],
             "icons": [
                 {
-                    "src": "/pwa-icon.svg",
-                    "sizes": "any",
-                    "type": "image/svg+xml",
+                    "src": "https://raw.githubusercontent.com/svnig7/svnig7/refs/heads/main/Images/Stremio%20Bot.png",
+                    "sizes": "512x512",
+                    "type": "image/png",
                     "purpose": "any"
                 },
                 {
-                    "src": "/pwa-icon.svg",
-                    "sizes": "any",
-                    "type": "image/svg+xml",
+                    "src": "https://raw.githubusercontent.com/svnig7/svnig7/refs/heads/main/Images/Stremio%20Bot.png",
+                    "sizes": "512x512",
+                    "type": "image/png",
                     "purpose": "maskable"
                 }
             ]
@@ -275,7 +275,7 @@ async def service_worker():
         headers={"Cache-Control": "no-cache", "Service-Worker-Allowed": "/"}
     )
 
-@app.get("/status")
+@app.api_route("/status", methods=["GET", "HEAD"])
 async def public_status():
     return {"status": "ok", "version": __version__}
 
